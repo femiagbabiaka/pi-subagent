@@ -1,20 +1,24 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DynamicBorder, type ExtensionAPI, type ExtensionContext, keyHint } from "@earendil-works/pi-coding-agent";
 import { Container, type SelectItem, SelectList, Text, type TUI } from "@earendil-works/pi-tui";
 import {
+	collectLiveRexBlocks,
 	effectiveRunState,
 	inboxDir,
+	isRunAlive,
+	killRun,
 	launchRun,
 	listRuns,
 	readMetadata,
 	removeRunDir,
+	resolveDefaultBackend,
+	runBackend,
 	runDisplayName,
 	type InboxMessage,
 	type RunMetadata,
-	tmuxSessionExists,
 	updateMetadata,
 	waitForRunShutdown,
 } from "./shared.ts";
@@ -27,8 +31,39 @@ function isInboxMessage(value: unknown): value is InboxMessage {
 	return typeof message.message === "string" && (message.delivery === "auto" || message.delivery === "followUp");
 }
 
-function displayState(metadata: RunMetadata): string {
-	return effectiveRunState(metadata).padEnd(8);
+function displayState(metadata: RunMetadata, liveRexBlocks: Map<string, Set<string>>): string {
+	return effectiveRunState(metadata, liveRexBlocks).padEnd(8);
+}
+
+function runCommand(command: string, args: string[], stdio: "inherit" | "ignore"): Promise<number | null> {
+	return new Promise<number | null>((resolveExit) => {
+		const child = spawn(command, args, { stdio });
+		child.on("error", () => resolveExit(null));
+		child.on("close", resolveExit);
+	});
+}
+
+async function focusRexRun(run: RunMetadata, ctx: ExtensionContext): Promise<void> {
+	if (!run.rexSession || !run.rexBlock) {
+		ctx.ui.notify(`Missing Rex pane metadata for ${run.handle}`, "error");
+		return;
+	}
+	if (process.env.REX_CLIENT && process.env.REX_SESSION && process.env.REX_SESSION !== run.rexSession && run.rexWindow) {
+		await runCommand(
+			"rex",
+			[
+				"-C",
+				process.env.REX_CLIENT,
+				"do",
+				"session.select",
+				`session_id=${run.rexSession}`,
+				`window_id=${run.rexWindow}`,
+			],
+			"ignore",
+		);
+	}
+	const exitCode = await runCommand("rex", ["block", "focus", "-s", run.rexSession, run.rexBlock], "ignore");
+	if (exitCode !== 0) ctx.ui.notify(`Could not focus ${run.handle}`, "error");
 }
 
 export default function subagentExtension(pi: ExtensionAPI) {
@@ -40,7 +75,9 @@ export default function subagentExtension(pi: ExtensionAPI) {
 	pi.registerCommand("subagent", {
 		description: "Select and attach to a subagent spawned by this session",
 		handler: async (_args, ctx) => {
-			const runs = listRuns(ctx.sessionManager.getSessionId()).filter((run) => effectiveRunState(run) !== "exited");
+			const sessionRuns = listRuns(ctx.sessionManager.getSessionId());
+			const liveRexBlocks = collectLiveRexBlocks(sessionRuns);
+			const runs = sessionRuns.filter((run) => effectiveRunState(run, liveRexBlocks) !== "exited");
 			if (runs.length === 0) {
 				ctx.ui.notify("No active subagents spawned by this session", "info");
 				return;
@@ -48,7 +85,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
 
 			const items: SelectItem[] = runs.map((run) => ({
 				value: run.handle,
-				label: `${runDisplayName(run)}  ${displayState(run)}  ${run.provider}/${run.model}  ${run.thinking}`,
+				label: `${runDisplayName(run)}  ${displayState(run, liveRexBlocks)}  ${run.provider}/${run.model}  ${run.thinking}`,
 			}));
 			let tui: TUI | undefined;
 			const selected = await ctx.ui.custom<string | undefined>((customTui, theme, _keybindings, done) => {
@@ -92,23 +129,25 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			const run = runs.find((candidate) => candidate.handle === selected);
 			if (!run) return;
 
+			if (runBackend(run) === "rex") {
+				await focusRexRun(run, ctx);
+				return;
+			}
+
+			if (!run.tmuxSession) {
+				ctx.ui.notify(`Missing tmux session metadata for ${run.handle}`, "error");
+				return;
+			}
+
 			if (process.env.TMUX) {
-				const exitCode = await new Promise<number | null>((resolveExit) => {
-					const child = spawn("tmux", ["switch-client", "-t", run.tmuxSession], { stdio: "inherit" });
-					child.on("error", () => resolveExit(null));
-					child.on("close", resolveExit);
-				});
+				const exitCode = await runCommand("tmux", ["switch-client", "-t", run.tmuxSession], "inherit");
 				if (exitCode !== 0) ctx.ui.notify(`Could not switch to ${run.handle}`, "error");
 				return;
 			}
 
 			tui.stop();
 			try {
-				const exitCode = await new Promise<number | null>((resolveExit) => {
-					const child = spawn("tmux", ["attach-session", "-t", run.tmuxSession], { stdio: "inherit" });
-					child.on("error", () => resolveExit(null));
-					child.on("close", resolveExit);
-				});
+				const exitCode = await runCommand("tmux", ["attach-session", "-t", run.tmuxSession], "inherit");
 				if (exitCode !== 0) process.stderr.write(`Could not attach to ${run.handle}\n`);
 			} finally {
 				tui.start();
@@ -123,8 +162,10 @@ export default function subagentExtension(pi: ExtensionAPI) {
 
 		const refreshWidget = (): void => {
 			if (!widgetContext) return;
-			const activeRuns = listRuns(widgetContext.sessionManager.getSessionId())
-				.map((run) => ({ run, state: effectiveRunState(run) }))
+			const sessionRuns = listRuns(widgetContext.sessionManager.getSessionId());
+			const liveRexBlocks = collectLiveRexBlocks(sessionRuns);
+			const activeRuns = sessionRuns
+				.map((run) => ({ run, state: effectiveRunState(run, liveRexBlocks) }))
 				.filter(({ state }) => state !== "exited");
 			if (activeRuns.length === 0) {
 				widgetContext.ui.setWidget("subagents", undefined);
@@ -147,14 +188,37 @@ export default function subagentExtension(pi: ExtensionAPI) {
 		};
 
 		pi.on("session_start", (_event, ctx) => {
-			// Relaunch children that were suspended when this session was last quit or switched away from.
-			for (const run of listRuns(ctx.sessionManager.getSessionId())) {
-				if (!run.suspended || tmuxSessionExists(run.tmuxSession)) continue;
+			const sessionRuns = listRuns(ctx.sessionManager.getSessionId());
+			const liveRexBlocks = collectLiveRexBlocks(sessionRuns);
+			const resumeBackend = resolveDefaultBackend();
+
+			for (const run of sessionRuns) {
+				if (!run.suspended || isRunAlive(run, liveRexBlocks)) continue;
 				if (!existsSync(run.sessionFile)) {
 					removeRunDir(run.runDir);
 					continue;
 				}
-				const starting = updateMetadata(run.runDir, { state: "starting", error: undefined }) ?? run;
+				const resumePatch: Partial<RunMetadata> =
+					resumeBackend === "rex"
+						? {
+								backend: "rex",
+								rexSession: process.env.REX_SESSION,
+								rexBlock: undefined,
+								rexWindow: undefined,
+								tmuxSession: undefined,
+								state: "starting",
+								error: undefined,
+							}
+						: {
+								backend: "tmux",
+								tmuxSession: run.tmuxSession ?? `pi-subagent-${run.handle}`,
+								rexSession: undefined,
+								rexBlock: undefined,
+								rexWindow: undefined,
+								state: "starting",
+								error: undefined,
+							};
+				const starting = updateMetadata(run.runDir, resumePatch) ?? { ...run, ...resumePatch };
 				try {
 					launchRun(starting);
 				} catch (error) {
@@ -177,15 +241,16 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			widgetContext = undefined;
 			ctx.ui.setWidget("subagents", undefined);
 			if (event.reason === "reload") return;
-			// Suspend running children: stop the process but keep transcript and metadata so resuming this
-			// session relaunches them. Children that already exited on their own are discarded.
-			for (const run of listRuns(ctx.sessionManager.getSessionId())) {
-				if (!tmuxSessionExists(run.tmuxSession)) {
+
+			const sessionRuns = listRuns(ctx.sessionManager.getSessionId());
+			const liveRexBlocks = collectLiveRexBlocks(sessionRuns);
+			for (const run of sessionRuns) {
+				if (!isRunAlive(run, liveRexBlocks)) {
 					if (!run.suspended) removeRunDir(run.runDir);
 					continue;
 				}
 				updateMetadata(run.runDir, { suspended: true });
-				spawnSync("tmux", ["kill-session", "-t", run.tmuxSession], { stdio: "ignore" });
+				killRun(run);
 				await waitForRunShutdown(run.runDir);
 			}
 		});

@@ -14,6 +14,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 export type RunState = "starting" | "busy" | "idle" | "exited" | "error";
+export type MultiplexerBackend = "tmux" | "rex";
+export type RexPlacement = "split" | "window";
 
 export interface RunMetadata {
 	version: 1;
@@ -22,16 +24,18 @@ export interface RunMetadata {
 	parentSessionId?: string;
 	parentSessionFile?: string;
 	childSessionId?: string;
-	tmuxSession: string;
+	backend?: MultiplexerBackend;
+	tmuxSession?: string;
+	rexSession?: string;
+	rexBlock?: string;
+	rexWindow?: string;
 	runDir: string;
 	sessionFile: string;
 	cwd: string;
 	provider: string;
 	model: string;
 	thinking: string;
-	/** Extra pi CLI flags (tools, isolation) reused when the run is relaunched. */
 	launchArgs?: string[];
-	/** Set by the parent when it stops the child on quit or session switch; the child is relaunched on resume. */
 	suspended?: boolean;
 	state: RunState;
 	hasStarted: boolean;
@@ -64,6 +68,11 @@ interface AssistantEntry extends SessionEntry {
 	message: AssistantMessage;
 }
 
+interface RexCreateResult {
+	block_ids?: unknown;
+	window_id?: unknown;
+}
+
 export function getAgentDir(): string {
 	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 }
@@ -94,16 +103,44 @@ export function runDisplayName(metadata: RunMetadata): string {
 	return metadata.name ? `${metadata.name} (${metadata.handle})` : metadata.handle;
 }
 
+export function runBackend(metadata: Pick<RunMetadata, "backend">): MultiplexerBackend {
+	return metadata.backend === "rex" ? "rex" : "tmux";
+}
+
+export function rexBlockLabel(metadata: Pick<RunMetadata, "name" | "handle">): string {
+	return `subagent: ${metadata.name ?? metadata.handle}`;
+}
+
+export function rexAvailable(): boolean {
+	return spawnSync("rex", ["version"], { stdio: "ignore" }).status === 0;
+}
+
+export function resolveDefaultBackend(): MultiplexerBackend {
+	const configured = process.env.PI_SUBAGENT_BACKEND?.trim().toLowerCase();
+	if (configured === "rex" || configured === "tmux") return configured;
+	if (process.env.REX_SESSION && rexAvailable()) return "rex";
+	return "tmux";
+}
+
+export function resolveRexPlacement(): RexPlacement {
+	return process.env.PI_SUBAGENT_REX_PLACEMENT?.trim().toLowerCase() === "window" ? "window" : "split";
+}
+
 export function readMetadata(runDir: string): RunMetadata | undefined {
 	try {
 		const value: unknown = JSON.parse(readFileSync(metadataPath(runDir), "utf8"));
 		if (typeof value !== "object" || value === null) return undefined;
 		const metadata = value as Partial<RunMetadata>;
+		const backendValid = metadata.backend === undefined || metadata.backend === "tmux" || metadata.backend === "rex";
+		const backend = metadata.backend === "rex" ? "rex" : "tmux";
+		const targetValid =
+			backend === "rex" ? typeof metadata.rexSession === "string" : typeof metadata.tmuxSession === "string";
 		if (
 			metadata.version !== 1 ||
 			typeof metadata.handle !== "string" ||
 			(metadata.name !== undefined && !isValidRunName(metadata.name)) ||
-			typeof metadata.tmuxSession !== "string" ||
+			!backendValid ||
+			!targetValid ||
 			typeof metadata.sessionFile !== "string" ||
 			typeof metadata.runDir !== "string"
 		) {
@@ -155,24 +192,214 @@ export function tmuxSessionExists(session: string): boolean {
 	return spawnSync("tmux", ["has-session", "-t", session], { stdio: "ignore" }).status === 0;
 }
 
-/** Start the child pi process for a run in its tmux session. `initialArgs` are only passed on first spawn. */
-export function launchRun(metadata: RunMetadata, initialArgs: string[] = []): void {
-	let launcher = "pi";
-	const testLauncher = join(metadata.cwd, "pi-test.sh");
+export function rexListLiveBlocks(sessionId: string): Set<string> {
+	const result = spawnSync("rex", ["block", "ls", "-s", sessionId, "-q", "--short=false"], {
+		encoding: "utf8",
+	});
+	if (result.status !== 0) return new Set();
+	const blocks = new Set<string>();
+	for (const line of result.stdout.split("\n")) {
+		const trimmed = line.trim();
+		if (trimmed) blocks.add(trimmed);
+	}
+	return blocks;
+}
+
+export function collectLiveRexBlocks(runs: RunMetadata[]): Map<string, Set<string>> {
+	const sessions = new Set<string>();
+	for (const run of runs) {
+		if (runBackend(run) === "rex" && run.rexSession) sessions.add(run.rexSession);
+	}
+	const result = new Map<string, Set<string>>();
+	for (const sessionId of sessions) {
+		result.set(sessionId, rexListLiveBlocks(sessionId));
+	}
+	return result;
+}
+
+export function isRunAlive(metadata: RunMetadata, liveRexBlocks?: Map<string, Set<string>>): boolean {
+	if (runBackend(metadata) === "rex") {
+		if (!metadata.rexSession || !metadata.rexBlock) return false;
+		const blocks = liveRexBlocks?.get(metadata.rexSession) ?? rexListLiveBlocks(metadata.rexSession);
+		return blocks.has(metadata.rexBlock);
+	}
+	return Boolean(metadata.tmuxSession) && tmuxSessionExists(metadata.tmuxSession!);
+}
+
+export function runTargetHint(metadata: RunMetadata): string {
+	if (runBackend(metadata) === "rex" && metadata.rexSession && metadata.rexBlock) {
+		return `Focus: rex block focus -s ${metadata.rexSession} ${metadata.rexBlock}`;
+	}
+	return `Attach: tmux attach -t ${metadata.tmuxSession}`;
+}
+
+export function renameRunPane(metadata: RunMetadata): void {
+	if (runBackend(metadata) !== "rex" || !metadata.rexSession || !metadata.rexBlock) return;
+	spawnSync("rex", ["block", "rename", "-s", metadata.rexSession, metadata.rexBlock, rexBlockLabel(metadata)], {
+		stdio: "ignore",
+	});
+}
+
+export function killRun(metadata: RunMetadata): void {
+	if (runBackend(metadata) === "rex") {
+		if (!metadata.rexSession || !metadata.rexBlock) return;
+		spawnSync("rex", ["block", "close", "-s", metadata.rexSession, metadata.rexBlock], { stdio: "ignore" });
+		return;
+	}
+	if (!metadata.tmuxSession) return;
+	spawnSync("tmux", ["kill-session", "-t", metadata.tmuxSession], { stdio: "ignore" });
+}
+
+function resolveLauncher(cwd: string): string {
+	const testLauncher = join(cwd, "pi-test.sh");
 	try {
 		accessSync(testLauncher, constants.X_OK);
-		launcher = testLauncher;
+		return testLauncher;
 	} catch {
-		// Use the installed pi executable.
+		return "pi";
+	}
+}
+
+function buildChildCommand(metadata: RunMetadata, initialArgs: string[]): string[] {
+	return [
+		"env",
+		`PI_SUBAGENT_RUN_DIR=${metadata.runDir}`,
+		resolveLauncher(metadata.cwd),
+		"--session",
+		metadata.sessionFile,
+		"--provider",
+		metadata.provider,
+		"--model",
+		metadata.model,
+		"--thinking",
+		metadata.thinking,
+		...(metadata.launchArgs ?? []),
+		...initialArgs,
+	];
+}
+
+function findActiveRexSibling(metadata: RunMetadata, sessionId: string, liveBlocks: Set<string>): RunMetadata | undefined {
+	if (!metadata.parentSessionId) return undefined;
+	const siblings = listRuns(metadata.parentSessionId).filter(
+		(candidate) =>
+			candidate.handle !== metadata.handle &&
+			runBackend(candidate) === "rex" &&
+			candidate.rexSession === sessionId &&
+			Boolean(candidate.rexBlock) &&
+			liveBlocks.has(candidate.rexBlock!),
+	);
+	return siblings.at(-1);
+}
+
+function parseRexCreateResult(stdout: string): { blockId: string; windowId?: string } {
+	let parsed: RexCreateResult;
+	try {
+		parsed = JSON.parse(stdout) as RexCreateResult;
+	} catch {
+		throw new Error(`Invalid JSON from rex: ${stdout.trim()}`);
+	}
+	const blockId =
+		Array.isArray(parsed.block_ids) && typeof parsed.block_ids[0] === "string" ? parsed.block_ids[0] : undefined;
+	if (!blockId) throw new Error("rex did not return a block ID");
+	const windowId = typeof parsed.window_id === "string" ? parsed.window_id : undefined;
+	return { blockId, windowId };
+}
+
+function launchRexRun(metadata: RunMetadata, initialArgs: string[]): RunMetadata {
+	const rexSession = metadata.rexSession || process.env.REX_SESSION;
+	if (!rexSession) throw new Error("REX_SESSION is not set; cannot create Rex pane");
+
+	const liveBlocks = rexListLiveBlocks(rexSession);
+	const placement = resolveRexPlacement();
+	const sibling = findActiveRexSibling(metadata, rexSession, liveBlocks);
+	const parentBlock = process.env.REX_BLOCK;
+	const childCommand = buildChildCommand(metadata, initialArgs);
+
+	let rexArgs: string[];
+	if (sibling?.rexBlock) {
+		rexArgs = [
+			"split",
+			"-s",
+			rexSession,
+			"-b",
+			sibling.rexBlock,
+			"--split=below",
+			"--ratio",
+			"50",
+			"-c",
+			metadata.cwd,
+			"--label",
+			rexBlockLabel(metadata),
+			"--focus=false",
+			"--json",
+			"--",
+			...childCommand,
+		];
+	} else if (placement === "split" && parentBlock && liveBlocks.has(parentBlock)) {
+		rexArgs = [
+			"split",
+			"-s",
+			rexSession,
+			"-b",
+			parentBlock,
+			"--split=right",
+			"--ratio",
+			"45",
+			"-c",
+			metadata.cwd,
+			"--label",
+			rexBlockLabel(metadata),
+			"--focus=false",
+			"--json",
+			"--",
+			...childCommand,
+		];
+	} else {
+		rexArgs = [
+			"run",
+			"-s",
+			rexSession,
+			"-c",
+			metadata.cwd,
+			"--label",
+			rexBlockLabel(metadata),
+			"--focus=false",
+			"--json",
+			"--",
+			...childCommand,
+		];
 	}
 
+	const result = spawnSync("rex", rexArgs, { encoding: "utf8" });
+	if (result.status !== 0) {
+		throw new Error(result.stderr.trim() || result.stdout.trim() || "Failed to create Rex pane");
+	}
+	const { blockId, windowId } = parseRexCreateResult(result.stdout);
+	const updated =
+		updateMetadata(metadata.runDir, {
+			backend: "rex",
+			rexSession,
+			rexBlock: blockId,
+			rexWindow: windowId ?? sibling?.rexWindow,
+		}) ?? {
+			...metadata,
+			backend: "rex",
+			rexSession,
+			rexBlock: blockId,
+			rexWindow: windowId ?? sibling?.rexWindow,
+		};
+	return updated;
+}
+
+function launchTmuxRun(metadata: RunMetadata, initialArgs: string[]): RunMetadata {
+	const tmuxSession = metadata.tmuxSession ?? `pi-subagent-${metadata.handle}`;
 	const result = spawnSync(
 		"tmux",
 		[
 			"new-session",
 			"-d",
 			"-s",
-			metadata.tmuxSession,
+			tmuxSession,
 			"-x",
 			"120",
 			"-y",
@@ -180,29 +407,26 @@ export function launchRun(metadata: RunMetadata, initialArgs: string[] = []): vo
 			"-c",
 			metadata.cwd,
 			"--",
-			"env",
-			`PI_SUBAGENT_RUN_DIR=${metadata.runDir}`,
-			launcher,
-			"--session",
-			metadata.sessionFile,
-			"--provider",
-			metadata.provider,
-			"--model",
-			metadata.model,
-			"--thinking",
-			metadata.thinking,
-			...(metadata.launchArgs ?? []),
-			...initialArgs,
+			...buildChildCommand(metadata, initialArgs),
 		],
 		{ encoding: "utf8" },
 	);
 	if (result.status !== 0) throw new Error(result.stderr.trim() || "Failed to create tmux session");
+	if (metadata.tmuxSession !== tmuxSession || metadata.backend !== "tmux") {
+		return updateMetadata(metadata.runDir, { backend: "tmux", tmuxSession }) ?? { ...metadata, backend: "tmux", tmuxSession };
+	}
+	return metadata;
 }
 
-export function effectiveRunState(metadata: RunMetadata): RunState {
+export function launchRun(metadata: RunMetadata, initialArgs: string[] = []): RunMetadata {
+	if (runBackend(metadata) === "rex") return launchRexRun(metadata, initialArgs);
+	return launchTmuxRun(metadata, initialArgs);
+}
+
+export function effectiveRunState(metadata: RunMetadata, liveRexBlocks?: Map<string, Set<string>>): RunState {
 	if (
 		(metadata.state === "starting" || metadata.state === "busy" || metadata.state === "idle") &&
-		!tmuxSessionExists(metadata.tmuxSession)
+		!isRunAlive(metadata, liveRexBlocks)
 	) {
 		return "exited";
 	}
@@ -265,7 +489,7 @@ export function readLatestAssistant(sessionFile: string): AssistantMessage | und
 			const value: unknown = JSON.parse(line);
 			if (isSessionEntry(value)) entries.push(value);
 		} catch {
-			// The final JSONL record may still be in the process of being appended.
+			continue;
 		}
 	}
 	return activeBranch(entries).findLast(isAssistantEntry)?.message;

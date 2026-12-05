@@ -17,6 +17,7 @@ import {
 	resolveDefaultBackend,
 	runBackend,
 	runDisplayName,
+	runLiveness,
 	type InboxMessage,
 	type RunMetadata,
 	updateMetadata,
@@ -31,7 +32,7 @@ function isInboxMessage(value: unknown): value is InboxMessage {
 	return typeof message.message === "string" && (message.delivery === "auto" || message.delivery === "followUp");
 }
 
-function displayState(metadata: RunMetadata, liveRexBlocks: Map<string, Set<string>>): string {
+function displayState(metadata: RunMetadata, liveRexBlocks: Map<string, Set<string> | undefined>): string {
 	return effectiveRunState(metadata, liveRexBlocks).padEnd(8);
 }
 
@@ -48,19 +49,10 @@ async function focusRexRun(run: RunMetadata, ctx: ExtensionContext): Promise<voi
 		ctx.ui.notify(`Missing Rex pane metadata for ${run.handle}`, "error");
 		return;
 	}
-	if (process.env.REX_CLIENT && process.env.REX_SESSION && process.env.REX_SESSION !== run.rexSession && run.rexWindow) {
-		await runCommand(
-			"rex",
-			[
-				"-C",
-				process.env.REX_CLIENT,
-				"do",
-				"session.select",
-				`session_id=${run.rexSession}`,
-				`window_id=${run.rexWindow}`,
-			],
-			"ignore",
-		);
+	if (process.env.REX_CLIENT && process.env.REX_SESSION && process.env.REX_SESSION !== run.rexSession) {
+		const selectArgs = ["-C", process.env.REX_CLIENT, "do", "session.select", `session_id=${run.rexSession}`];
+		if (run.rexWindow) selectArgs.push(`window_id=${run.rexWindow}`);
+		await runCommand("rex", selectArgs, "ignore");
 	}
 	const exitCode = await runCommand("rex", ["block", "focus", "-s", run.rexSession, run.rexBlock], "ignore");
 	if (exitCode !== 0) ctx.ui.notify(`Could not focus ${run.handle}`, "error");
@@ -190,7 +182,6 @@ export default function subagentExtension(pi: ExtensionAPI) {
 		pi.on("session_start", (_event, ctx) => {
 			const sessionRuns = listRuns(ctx.sessionManager.getSessionId());
 			const liveRexBlocks = collectLiveRexBlocks(sessionRuns);
-			const resumeBackend = resolveDefaultBackend();
 
 			for (const run of sessionRuns) {
 				if (!run.suspended || isRunAlive(run, liveRexBlocks)) continue;
@@ -198,28 +189,32 @@ export default function subagentExtension(pi: ExtensionAPI) {
 					removeRunDir(run.runDir);
 					continue;
 				}
-				const resumePatch: Partial<RunMetadata> =
-					resumeBackend === "rex"
-						? {
-								backend: "rex",
-								rexSession: process.env.REX_SESSION,
-								rexBlock: undefined,
-								rexWindow: undefined,
-								tmuxSession: undefined,
-								state: "starting",
-								error: undefined,
-							}
-						: {
-								backend: "tmux",
-								tmuxSession: run.tmuxSession ?? `pi-subagent-${run.handle}`,
-								rexSession: undefined,
-								rexBlock: undefined,
-								rexWindow: undefined,
-								state: "starting",
-								error: undefined,
-							};
-				const starting = updateMetadata(run.runDir, resumePatch) ?? { ...run, ...resumePatch };
 				try {
+					const resumeBackend = resolveDefaultBackend();
+					if (resumeBackend === "rex" && !process.env.REX_SESSION) {
+						throw new Error("REX_SESSION is not set; cannot resume Rex subagent");
+					}
+					const resumePatch: Partial<RunMetadata> =
+						resumeBackend === "rex"
+							? {
+									backend: "rex",
+									rexSession: process.env.REX_SESSION,
+									rexBlock: undefined,
+									rexWindow: undefined,
+									tmuxSession: undefined,
+									state: "starting",
+									error: undefined,
+								}
+							: {
+									backend: "tmux",
+									tmuxSession: run.tmuxSession ?? `pi-subagent-${run.handle}`,
+									rexSession: undefined,
+									rexBlock: undefined,
+									rexWindow: undefined,
+									state: "starting",
+									error: undefined,
+								};
+					const starting = updateMetadata(run.runDir, resumePatch) ?? { ...run, ...resumePatch };
 					launchRun(starting);
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
@@ -245,8 +240,13 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			const sessionRuns = listRuns(ctx.sessionManager.getSessionId());
 			const liveRexBlocks = collectLiveRexBlocks(sessionRuns);
 			for (const run of sessionRuns) {
-				if (!isRunAlive(run, liveRexBlocks)) {
+				const liveness = runLiveness(run, liveRexBlocks);
+				if (liveness === "dead") {
 					if (!run.suspended) removeRunDir(run.runDir);
+					continue;
+				}
+				if (liveness === "unknown") {
+					updateMetadata(run.runDir, { suspended: true });
 					continue;
 				}
 				updateMetadata(run.runDir, { suspended: true });

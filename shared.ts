@@ -117,13 +117,21 @@ export function rexAvailable(): boolean {
 
 export function resolveDefaultBackend(): MultiplexerBackend {
 	const configured = process.env.PI_SUBAGENT_BACKEND?.trim().toLowerCase();
-	if (configured === "rex" || configured === "tmux") return configured;
+	if (configured) {
+		if (configured === "rex" || configured === "tmux") return configured;
+		throw new Error(`Invalid PI_SUBAGENT_BACKEND: ${process.env.PI_SUBAGENT_BACKEND} (expected "rex" or "tmux")`);
+	}
 	if (process.env.REX_SESSION && rexAvailable()) return "rex";
 	return "tmux";
 }
 
 export function resolveRexPlacement(): RexPlacement {
-	return process.env.PI_SUBAGENT_REX_PLACEMENT?.trim().toLowerCase() === "window" ? "window" : "split";
+	const configured = process.env.PI_SUBAGENT_REX_PLACEMENT?.trim().toLowerCase();
+	if (!configured || configured === "split") return "split";
+	if (configured === "window") return "window";
+	throw new Error(
+		`Invalid PI_SUBAGENT_REX_PLACEMENT: ${process.env.PI_SUBAGENT_REX_PLACEMENT} (expected "split" or "window")`,
+	);
 }
 
 export function readMetadata(runDir: string): RunMetadata | undefined {
@@ -192,11 +200,18 @@ export function tmuxSessionExists(session: string): boolean {
 	return spawnSync("tmux", ["has-session", "-t", session], { stdio: "ignore" }).status === 0;
 }
 
-export function rexListLiveBlocks(sessionId: string): Set<string> {
+export type RunLiveness = "alive" | "dead" | "unknown";
+
+export function rexListLiveBlocks(sessionId: string): Set<string> | undefined {
 	const result = spawnSync("rex", ["block", "ls", "-s", sessionId, "-q", "--short=false"], {
 		encoding: "utf8",
 	});
-	if (result.status !== 0) return new Set();
+	if (result.error) return undefined;
+	if (result.status !== 0) {
+		const stderr = (result.stderr ?? "").toLowerCase();
+		if (stderr.includes("not_found") || stderr.includes("not found")) return new Set();
+		return undefined;
+	}
 	const blocks = new Set<string>();
 	for (const line of result.stdout.split("\n")) {
 		const trimmed = line.trim();
@@ -205,30 +220,39 @@ export function rexListLiveBlocks(sessionId: string): Set<string> {
 	return blocks;
 }
 
-export function collectLiveRexBlocks(runs: RunMetadata[]): Map<string, Set<string>> {
+export function collectLiveRexBlocks(runs: RunMetadata[]): Map<string, Set<string> | undefined> {
 	const sessions = new Set<string>();
 	for (const run of runs) {
 		if (runBackend(run) === "rex" && run.rexSession) sessions.add(run.rexSession);
 	}
-	const result = new Map<string, Set<string>>();
+	const result = new Map<string, Set<string> | undefined>();
 	for (const sessionId of sessions) {
 		result.set(sessionId, rexListLiveBlocks(sessionId));
 	}
 	return result;
 }
 
-export function isRunAlive(metadata: RunMetadata, liveRexBlocks?: Map<string, Set<string>>): boolean {
+export function runLiveness(metadata: RunMetadata, liveRexBlocks?: Map<string, Set<string> | undefined>): RunLiveness {
 	if (runBackend(metadata) === "rex") {
-		if (!metadata.rexSession || !metadata.rexBlock) return false;
-		const blocks = liveRexBlocks?.get(metadata.rexSession) ?? rexListLiveBlocks(metadata.rexSession);
-		return blocks.has(metadata.rexBlock);
+		if (!metadata.rexSession || !metadata.rexBlock) return "dead";
+		const blocks = liveRexBlocks?.has(metadata.rexSession)
+			? liveRexBlocks.get(metadata.rexSession)
+			: rexListLiveBlocks(metadata.rexSession);
+		if (blocks === undefined) return "unknown";
+		return blocks.has(metadata.rexBlock) ? "alive" : "dead";
 	}
-	return Boolean(metadata.tmuxSession) && tmuxSessionExists(metadata.tmuxSession!);
+	return Boolean(metadata.tmuxSession) && tmuxSessionExists(metadata.tmuxSession!) ? "alive" : "dead";
+}
+
+export function isRunAlive(metadata: RunMetadata, liveRexBlocks?: Map<string, Set<string> | undefined>): boolean {
+	return runLiveness(metadata, liveRexBlocks) === "alive";
 }
 
 export function runTargetHint(metadata: RunMetadata): string {
-	if (runBackend(metadata) === "rex" && metadata.rexSession && metadata.rexBlock) {
-		return `Focus: rex block focus -s ${metadata.rexSession} ${metadata.rexBlock}`;
+	if (runBackend(metadata) === "rex") {
+		return metadata.rexSession && metadata.rexBlock
+			? `Focus: rex block focus -s ${metadata.rexSession} ${metadata.rexBlock}`
+			: `Focus: rex session ${metadata.rexSession ?? "(unknown)"}`;
 	}
 	return `Attach: tmux attach -t ${metadata.tmuxSession}`;
 }
@@ -309,7 +333,7 @@ function launchRexRun(metadata: RunMetadata, initialArgs: string[]): RunMetadata
 	const rexSession = metadata.rexSession || process.env.REX_SESSION;
 	if (!rexSession) throw new Error("REX_SESSION is not set; cannot create Rex pane");
 
-	const liveBlocks = rexListLiveBlocks(rexSession);
+	const liveBlocks = rexListLiveBlocks(rexSession) ?? new Set<string>();
 	const placement = resolveRexPlacement();
 	const sibling = findActiveRexSibling(metadata, rexSession, liveBlocks);
 	const parentBlock = process.env.REX_BLOCK;
@@ -375,19 +399,16 @@ function launchRexRun(metadata: RunMetadata, initialArgs: string[]): RunMetadata
 		throw new Error(result.stderr.trim() || result.stdout.trim() || "Failed to create Rex pane");
 	}
 	const { blockId, windowId } = parseRexCreateResult(result.stdout);
-	const updated =
-		updateMetadata(metadata.runDir, {
-			backend: "rex",
-			rexSession,
-			rexBlock: blockId,
-			rexWindow: windowId ?? sibling?.rexWindow,
-		}) ?? {
-			...metadata,
-			backend: "rex",
-			rexSession,
-			rexBlock: blockId,
-			rexWindow: windowId ?? sibling?.rexWindow,
-		};
+	const updated = updateMetadata(metadata.runDir, {
+		backend: "rex",
+		rexSession,
+		rexBlock: blockId,
+		rexWindow: windowId ?? sibling?.rexWindow,
+	});
+	if (!updated) {
+		spawnSync("rex", ["block", "close", "-s", rexSession, blockId], { stdio: "ignore" });
+		throw new Error("Failed to persist Rex pane metadata");
+	}
 	return updated;
 }
 
@@ -423,10 +444,13 @@ export function launchRun(metadata: RunMetadata, initialArgs: string[] = []): Ru
 	return launchTmuxRun(metadata, initialArgs);
 }
 
-export function effectiveRunState(metadata: RunMetadata, liveRexBlocks?: Map<string, Set<string>>): RunState {
+export function effectiveRunState(
+	metadata: RunMetadata,
+	liveRexBlocks?: Map<string, Set<string> | undefined>,
+): RunState {
 	if (
 		(metadata.state === "starting" || metadata.state === "busy" || metadata.state === "idle") &&
-		!isRunAlive(metadata, liveRexBlocks)
+		runLiveness(metadata, liveRexBlocks) === "dead"
 	) {
 		return "exited";
 	}

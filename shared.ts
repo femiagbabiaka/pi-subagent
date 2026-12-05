@@ -8,6 +8,7 @@ import {
 	readdirSync,
 	renameSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -72,6 +73,21 @@ interface RexCreateResult {
 	block_ids?: unknown;
 	window_id?: unknown;
 }
+
+interface RexTiledBlock {
+	blockId: string;
+	windowId: string;
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+const REX_LOCK_STALE_MS = 10_000;
+const REX_LOCK_TIMEOUT_MS = 15_000;
+const REX_LOCK_POLL_MS = 25;
+const REX_COLUMN_EPSILON = 0.01;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 export function getAgentDir(): string {
 	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
@@ -267,7 +283,12 @@ export function renameRunPane(metadata: RunMetadata): void {
 export function killRun(metadata: RunMetadata): void {
 	if (runBackend(metadata) === "rex") {
 		if (!metadata.rexSession || !metadata.rexBlock) return;
-		spawnSync("rex", ["block", "close", "-s", metadata.rexSession, metadata.rexBlock], { stdio: "ignore" });
+		const rexSession = metadata.rexSession;
+		const rexBlock = metadata.rexBlock;
+		withRexLayoutLock(rexSession, () => {
+			spawnSync("rex", ["block", "close", "-s", rexSession, rexBlock], { stdio: "ignore" });
+			rebalanceRexSiblings(rexSession, metadata.parentSessionId, metadata.rexWindow);
+		});
 		return;
 	}
 	if (!metadata.tmuxSession) return;
@@ -302,8 +323,113 @@ function buildChildCommand(metadata: RunMetadata, initialArgs: string[]): string
 	];
 }
 
-function findActiveRexSibling(metadata: RunMetadata, sessionId: string, liveBlocks: Set<string>): RunMetadata | undefined {
-	if (!metadata.parentSessionId) return undefined;
+function sleepSync(ms: number): void {
+	Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+}
+
+function rexLayoutLockPath(sessionId: string): string {
+	return join(getRunsDir(), `.rex-layout-${sessionId.replace(/[^a-zA-Z0-9_-]/g, "_")}.lock`);
+}
+
+function withRexLayoutLock<T>(sessionId: string, fn: () => T): T {
+	mkdirSync(getRunsDir(), { recursive: true, mode: 0o700 });
+	const lockDir = rexLayoutLockPath(sessionId);
+	const deadline = Date.now() + REX_LOCK_TIMEOUT_MS;
+	let acquired = false;
+
+	while (Date.now() < deadline) {
+		try {
+			mkdirSync(lockDir, { mode: 0o700 });
+			acquired = true;
+			break;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "EEXIST") throw error;
+			try {
+				const stats = statSync(lockDir);
+				if (Date.now() - stats.mtimeMs > REX_LOCK_STALE_MS) {
+					rmSync(lockDir, { recursive: true, force: true });
+					continue;
+				}
+			} catch {
+				continue;
+			}
+			sleepSync(REX_LOCK_POLL_MS);
+		}
+	}
+
+	if (!acquired) {
+		throw new Error(`Timed out waiting for Rex layout lock for ${sessionId}`);
+	}
+
+	try {
+		return fn();
+	} finally {
+		rmSync(lockDir, { recursive: true, force: true });
+	}
+}
+
+function collectTiledBlocksFromLayout(
+	node: unknown,
+	windowId: string,
+	blocks: Map<string, RexTiledBlock>,
+): void {
+	if (typeof node !== "object" || node === null) return;
+	const record = node as Record<string, unknown>;
+	if (typeof record.block_id === "string" && Array.isArray(record.rect) && record.rect.length === 4) {
+		const [x, y, width, height] = record.rect;
+		if (
+			typeof x === "number" &&
+			typeof y === "number" &&
+			typeof width === "number" &&
+			typeof height === "number"
+		) {
+			blocks.set(record.block_id, { blockId: record.block_id, windowId, x, y, width, height });
+		}
+		return;
+	}
+	if (typeof record.split === "object" && record.split !== null) {
+		const split = record.split as Record<string, unknown>;
+		collectTiledBlocksFromLayout(split.before, windowId, blocks);
+		collectTiledBlocksFromLayout(split.after, windowId, blocks);
+	}
+}
+
+function readRexTiledBlocks(sessionId: string): Map<string, RexTiledBlock> | undefined {
+	const result = spawnSync("rex", ["api", "call", "-s", sessionId, "session.view"], { encoding: "utf8" });
+	if (result.error || result.status !== 0) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(result.stdout);
+	} catch {
+		return undefined;
+	}
+	if (typeof parsed !== "object" || parsed === null) return undefined;
+	const windows = (parsed as Record<string, unknown>).windows;
+	if (!Array.isArray(windows)) return undefined;
+
+	const blocks = new Map<string, RexTiledBlock>();
+	for (const windowEntry of windows) {
+		if (typeof windowEntry !== "object" || windowEntry === null) continue;
+		const win = windowEntry as Record<string, unknown>;
+		if (typeof win.window_id !== "string" || !Array.isArray(win.layers)) continue;
+		for (const layerEntry of win.layers) {
+			if (typeof layerEntry !== "object" || layerEntry === null) continue;
+			const layer = layerEntry as Record<string, unknown>;
+			if (layer.kind !== "tiled") continue;
+			collectTiledBlocksFromLayout(layer.layout, win.window_id, blocks);
+		}
+	}
+	return blocks;
+}
+
+function findActiveRexSiblings(
+	metadata: Pick<RunMetadata, "handle" | "parentSessionId">,
+	sessionId: string,
+	liveBlocks: Set<string>,
+	tiledBlocks?: Map<string, RexTiledBlock>,
+): RunMetadata[] {
+	if (!metadata.parentSessionId) return [];
 	const siblings = listRuns(metadata.parentSessionId).filter(
 		(candidate) =>
 			candidate.handle !== metadata.handle &&
@@ -312,7 +438,64 @@ function findActiveRexSibling(metadata: RunMetadata, sessionId: string, liveBloc
 			Boolean(candidate.rexBlock) &&
 			liveBlocks.has(candidate.rexBlock!),
 	);
-	return siblings.at(-1);
+	if (!tiledBlocks) return siblings;
+	return siblings.sort((a, b) => {
+		const rectA = a.rexBlock ? tiledBlocks.get(a.rexBlock) : undefined;
+		const rectB = b.rexBlock ? tiledBlocks.get(b.rexBlock) : undefined;
+		if (rectA && rectB) {
+			if (Math.abs(rectA.y - rectB.y) > REX_COLUMN_EPSILON) return rectA.y - rectB.y;
+			if (Math.abs(rectA.x - rectB.x) > REX_COLUMN_EPSILON) return rectA.x - rectB.x;
+		}
+		return a.createdAt.localeCompare(b.createdAt);
+	});
+}
+
+function rebalanceRexSiblings(
+	sessionId: string,
+	parentSessionId: string | undefined,
+	targetWindowId?: string,
+): void {
+	if (!parentSessionId) return;
+	const tiledBlocks = readRexTiledBlocks(sessionId);
+	if (!tiledBlocks) return;
+
+	const siblingBlocks: RexTiledBlock[] = [];
+	for (const run of listRuns(parentSessionId)) {
+		if (runBackend(run) !== "rex" || run.rexSession !== sessionId || !run.rexBlock) continue;
+		const block = tiledBlocks.get(run.rexBlock);
+		if (!block) continue;
+		if (targetWindowId && block.windowId !== targetWindowId) continue;
+		siblingBlocks.push(block);
+	}
+	if (siblingBlocks.length < 2) return;
+
+	const columns: RexTiledBlock[][] = [];
+	for (const block of siblingBlocks) {
+		const column = columns.find(
+			(group) =>
+				group[0].windowId === block.windowId &&
+				Math.abs(group[0].x - block.x) < REX_COLUMN_EPSILON &&
+				Math.abs(group[0].width - block.width) < REX_COLUMN_EPSILON,
+		);
+		if (column) column.push(block);
+		else columns.push([block]);
+	}
+
+	for (const column of columns) {
+		if (column.length < 2) continue;
+		column.sort((a, b) => a.y - b.y);
+		for (let i = 0; i < column.length - 1; i++) {
+			const ratio = 1 / (column.length - i);
+			const payload = JSON.stringify({
+				session_id: sessionId,
+				direction: "vertical",
+				before_block_id: column[i].blockId,
+				after_block_id: column[i + 1].blockId,
+				ratio,
+			});
+			spawnSync("rex", ["api", "call", "-s", sessionId, "session.resize_pane", payload], { stdio: "ignore" });
+		}
+	}
 }
 
 function parseRexCreateResult(stdout: string): { blockId: string; windowId?: string } {
@@ -333,83 +516,97 @@ function launchRexRun(metadata: RunMetadata, initialArgs: string[]): RunMetadata
 	const rexSession = metadata.rexSession || process.env.REX_SESSION;
 	if (!rexSession) throw new Error("REX_SESSION is not set; cannot create Rex pane");
 
-	const liveBlocks = rexListLiveBlocks(rexSession) ?? new Set<string>();
-	const placement = resolveRexPlacement();
-	const sibling = findActiveRexSibling(metadata, rexSession, liveBlocks);
-	const parentBlock = process.env.REX_BLOCK;
-	const childCommand = buildChildCommand(metadata, initialArgs);
+	return withRexLayoutLock(rexSession, () => {
+		const tiledBlocks = readRexTiledBlocks(rexSession);
+		const liveBlocks = tiledBlocks
+			? new Set(tiledBlocks.keys())
+			: (rexListLiveBlocks(rexSession) ?? new Set<string>());
+		const placement = resolveRexPlacement();
+		const siblings = findActiveRexSiblings(metadata, rexSession, liveBlocks, tiledBlocks);
+		const sibling = siblings.at(-1);
+		const parentBlock = process.env.REX_BLOCK;
+		const childCommand = buildChildCommand(metadata, initialArgs);
 
-	let rexArgs: string[];
-	if (sibling?.rexBlock) {
-		rexArgs = [
-			"split",
-			"-s",
-			rexSession,
-			"-b",
-			sibling.rexBlock,
-			"--split=below",
-			"--ratio",
-			"50",
-			"-c",
-			metadata.cwd,
-			"--label",
-			rexBlockLabel(metadata),
-			"--focus=false",
-			"--json",
-			"--",
-			...childCommand,
-		];
-	} else if (placement === "split" && parentBlock && liveBlocks.has(parentBlock)) {
-		rexArgs = [
-			"split",
-			"-s",
-			rexSession,
-			"-b",
-			parentBlock,
-			"--split=right",
-			"--ratio",
-			"45",
-			"-c",
-			metadata.cwd,
-			"--label",
-			rexBlockLabel(metadata),
-			"--focus=false",
-			"--json",
-			"--",
-			...childCommand,
-		];
-	} else {
-		rexArgs = [
-			"run",
-			"-s",
-			rexSession,
-			"-c",
-			metadata.cwd,
-			"--label",
-			rexBlockLabel(metadata),
-			"--focus=false",
-			"--json",
-			"--",
-			...childCommand,
-		];
-	}
+		let rexArgs: string[];
+		if (sibling?.rexBlock) {
+			rexArgs = [
+				"split",
+				"-s",
+				rexSession,
+				"-b",
+				sibling.rexBlock,
+				"--split=below",
+				"--ratio",
+				"50",
+				"-c",
+				metadata.cwd,
+				"--label",
+				rexBlockLabel(metadata),
+				"--focus=false",
+				"--json",
+				"--",
+				...childCommand,
+			];
+		} else if (placement === "split" && parentBlock && liveBlocks.has(parentBlock)) {
+			rexArgs = [
+				"split",
+				"-s",
+				rexSession,
+				"-b",
+				parentBlock,
+				"--split=right",
+				"--ratio",
+				"45",
+				"-c",
+				metadata.cwd,
+				"--label",
+				rexBlockLabel(metadata),
+				"--focus=false",
+				"--json",
+				"--",
+				...childCommand,
+			];
+		} else {
+			rexArgs = [
+				"run",
+				"-s",
+				rexSession,
+				"-c",
+				metadata.cwd,
+				"--label",
+				rexBlockLabel(metadata),
+				"--focus=false",
+				"--json",
+				"--",
+				...childCommand,
+			];
+		}
 
-	const result = spawnSync("rex", rexArgs, { encoding: "utf8" });
-	if (result.status !== 0) {
-		throw new Error(result.stderr.trim() || result.stdout.trim() || "Failed to create Rex pane");
-	}
-	const { blockId, windowId } = parseRexCreateResult(result.stdout);
-	const updated = updateMetadata(metadata.runDir, {
-		backend: "rex",
-		rexSession,
-		rexBlock: blockId,
-		rexWindow: windowId ?? sibling?.rexWindow,
+		const result = spawnSync("rex", rexArgs, { encoding: "utf8" });
+		if (result.status !== 0) {
+			throw new Error(result.stderr.trim() || result.stdout.trim() || "Failed to create Rex pane");
+		}
+		const { blockId, windowId } = parseRexCreateResult(result.stdout);
+		const resolvedWindowId =
+			windowId ??
+			(sibling?.rexBlock ? tiledBlocks?.get(sibling.rexBlock)?.windowId : undefined) ??
+			(parentBlock ? tiledBlocks?.get(parentBlock)?.windowId : undefined) ??
+			sibling?.rexWindow;
+		const updated = updateMetadata(metadata.runDir, {
+			backend: "rex",
+			rexSession,
+			rexBlock: blockId,
+			rexWindow: resolvedWindowId,
+		});
+		if (!updated) {
+			spawnSync("rex", ["block", "close", "-s", rexSession, blockId], { stdio: "ignore" });
+			throw new Error("Failed to persist Rex pane metadata");
+		}
+		if (siblings.length > 0) {
+			rebalanceRexSiblings(rexSession, metadata.parentSessionId, resolvedWindowId);
+		}
+		return updated;
 	});
-	if (!updated) {
-		spawnSync("rex", ["block", "close", "-s", rexSession, blockId], { stdio: "ignore" });
-		throw new Error("Failed to persist Rex pane metadata");
-	}
-	return updated;
 }
 
 function launchTmuxRun(metadata: RunMetadata, initialArgs: string[]): RunMetadata {
